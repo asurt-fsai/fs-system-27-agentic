@@ -1,163 +1,157 @@
+"""PSI - dummy vehicle / sensor interface.
+
+Boundary between the autonomous stack and the car (or a simulator). Simulates a
+straight track of cones and a kinematic vehicle driven by the controller output.
+
+Publishes:
+    /sensors/camera/image_raw  (sensor_msgs/Image)        10 Hz
+    /sensors/lidar/points      (sensor_msgs/PointCloud2)  10 Hz, cone points in 'lidar' (= base_link) frame
+    /vehicle/odom              (nav_msgs/Odometry)        50 Hz
+    /system/mission            (std_msgs/String)          transient-local (latched)
+
+Subscribes:
+    /control/cmd_vel           (geometry_msgs/Twist)
+    /control/status            (std_msgs/String)
+"""
 import math
 import struct
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image, PointCloud2, PointField
 from std_msgs.msg import String
 
+MISSION_QOS = QoSProfile(
+    depth=1,
+    durability=DurabilityPolicy.TRANSIENT_LOCAL,
+    reliability=ReliabilityPolicy.RELIABLE,
+)
+VALID_MISSIONS = ('trackdrive', 'autocross', 'skidpad')
+
 
 class PsiNode(Node):
-    """Dummy Vehicle/Platform Software Interface (PSI) node.
-
-    Publishes simulated camera images, LiDAR point clouds, vehicle odometry,
-    and mission selection while subscribing to control commands and status.
-    """
-
     def __init__(self) -> None:
         super().__init__('psi_node')
-
         self.declare_parameter('mission', 'trackdrive')
-        self.declare_parameter('publish_rate_hz', 10.0)
+        self.declare_parameter('lidar_range_m', 20.0)
+        self.declare_parameter('cmd_timeout_s', 0.5)
 
-        self._mission = str(self.get_parameter('mission').value)
-        rate_hz = float(self.get_parameter('publish_rate_hz').value)
-        self._dt = 1.0 / max(rate_hz, 0.1)
+        mission = str(self.get_parameter('mission').value).strip().lower()
+        if mission not in VALID_MISSIONS:
+            self.get_logger().warn(f'Unknown mission "{mission}", falling back to trackdrive')
+            mission = 'trackdrive'
+        self._mission = mission
 
-        # Simulated vehicle kinematic state in odom frame
-        self._x = 0.0
-        self._y = 0.0
-        self._yaw = 0.0
-        self._linear_vel = 2.0
-        self._angular_vel = 0.0
-        self._tick_count = 0
-        self._last_control_status = 'waiting'
-
-        # Publishers
-        self._camera_pub = self.create_publisher(Image, '/sensors/camera/image_raw', 10)
+        self._image_pub = self.create_publisher(Image, '/sensors/camera/image_raw', 10)
         self._lidar_pub = self.create_publisher(PointCloud2, '/sensors/lidar/points', 10)
         self._odom_pub = self.create_publisher(Odometry, '/vehicle/odom', 10)
-        self._mission_pub = self.create_publisher(String, '/system/mission', 10)
+        self._mission_pub = self.create_publisher(String, '/system/mission', MISSION_QOS)
 
-        # Subscribers
-        self._cmd_sub = self.create_subscription(
-            Twist,
-            '/control/cmd_vel',
-            self._cmd_vel_callback,
-            10,
-        )
-        self._status_sub = self.create_subscription(
-            String,
-            '/control/status',
-            self._control_status_callback,
-            10,
-        )
+        self._cmd_sub = self.create_subscription(Twist, '/control/cmd_vel', self._cmd_callback, 10)
+        self._status_sub = self.create_subscription(String, '/control/status', self._status_callback, 10)
 
-        self._timer = self.create_timer(self._dt, self._on_timer)
-        self.get_logger().info(
-            f'psi_node started (mission={self._mission}, rate={rate_hz:.1f} Hz)'
-        )
+        # Simulated world: straight track, cones every 4 m on both sides (y = +/-2 m).
+        self._world_cones = [(float(x), side) for x in range(0, 400, 4) for side in (2.0, -2.0)]
 
-    def _cmd_vel_callback(self, msg: Twist) -> None:
-        self._linear_vel = float(msg.linear.x)
-        self._angular_vel = float(msg.angular.z)
+        # Kinematic vehicle state.
+        self._x = self._y = self._yaw = 0.0
+        self._v = self._yaw_rate = 0.0
+        self._last_cmd_time = None
+        self._dt = 0.02
+        self._status = ''
+        self._tick = 0
 
-    def _control_status_callback(self, msg: String) -> None:
-        self._last_control_status = msg.data
+        self.create_timer(0.1, self._publish_sensors)
+        self.create_timer(self._dt, self._step_vehicle)
 
-    def _on_timer(self) -> None:
-        self._tick_count += 1
-        self._mission = str(self.get_parameter('mission').value)
-        now = self.get_clock().now().to_msg()
+        msg = String()
+        msg.data = self._mission
+        self._mission_pub.publish(msg)
+        self.get_logger().info(f'psi_node started (mission={self._mission})')
 
-        # Simple unicycle step so closed-loop control commands move the dummy car
-        self._yaw += self._angular_vel * self._dt
-        self._x += self._linear_vel * math.cos(self._yaw) * self._dt
-        self._y += self._linear_vel * math.sin(self._yaw) * self._dt
+    def _cmd_callback(self, msg: Twist) -> None:
+        self._v = msg.linear.x
+        self._yaw_rate = msg.angular.z
+        self._last_cmd_time = self.get_clock().now()
 
-        self._publish_odom(now)
-        self._publish_camera(now)
-        self._publish_lidar(now)
-        self._publish_mission()
+    def _status_callback(self, msg: String) -> None:
+        if msg.data != self._status:
+            self.get_logger().info(f'Control status: {msg.data}')
+        self._status = msg.data
 
-        if self._tick_count % 20 == 0:
-            self.get_logger().info(
-                f'PSI state: x={self._x:.2f}, y={self._y:.2f}, yaw={self._yaw:.2f}, '
-                f'v={self._linear_vel:.2f}, w={self._angular_vel:.2f}, '
-                f'ctrl="{self._last_control_status}"'
-            )
+    def _publish_sensors(self) -> None:
+        stamp = self.get_clock().now().to_msg()
 
-    def _publish_odom(self, stamp) -> None:
-        msg = Odometry()
-        msg.header.stamp = stamp
-        msg.header.frame_id = 'odom'
-        msg.child_frame_id = 'base_link'
+        img = Image()
+        img.header.stamp = stamp
+        img.header.frame_id = 'camera'
+        img.height, img.width = 4, 4
+        img.encoding = 'rgb8'
+        img.step = img.width * 3
+        img.data = bytes(img.height * img.step)
+        self._image_pub.publish(img)
 
-        msg.pose.pose.position.x = self._x
-        msg.pose.pose.position.y = self._y
-        msg.pose.pose.position.z = 0.0
-        msg.pose.pose.orientation.x = 0.0
-        msg.pose.pose.orientation.y = 0.0
-        msg.pose.pose.orientation.z = math.sin(self._yaw / 2.0)
-        msg.pose.pose.orientation.w = math.cos(self._yaw / 2.0)
+        # Cone points within range, expressed in the vehicle frame (4 points per cone).
+        rng = float(self.get_parameter('lidar_range_m').value)
+        c, s = math.cos(self._yaw), math.sin(self._yaw)
+        pts = []
+        for wx, wy in self._world_cones:
+            dx, dy = wx - self._x, wy - self._y
+            lx, ly = c * dx + s * dy, -s * dx + c * dy
+            if 0.0 < lx < rng and abs(ly) < rng:
+                for ox, oy, oz in ((0.05, 0.0, 0.1), (-0.05, 0.0, 0.1), (0.0, 0.05, 0.2), (0.0, -0.05, 0.2)):
+                    pts.append((lx + ox, ly + oy, oz))
 
-        msg.twist.twist.linear.x = self._linear_vel
-        msg.twist.twist.angular.z = self._angular_vel
-
-        self._odom_pub.publish(msg)
-
-    def _publish_camera(self, stamp) -> None:
-        width, height = 32, 24
-        msg = Image()
-        msg.header.stamp = stamp
-        msg.header.frame_id = 'camera_link'
-        msg.height = height
-        msg.width = width
-        msg.encoding = 'rgb8'
-        msg.is_bigendian = 0
-        msg.step = width * 3
-        intensity = (self._tick_count * 7) % 256
-        msg.data = bytes([intensity] * (width * height * 3))
-        self._camera_pub.publish(msg)
-
-    def _publish_lidar(self, stamp) -> None:
-        # 6 synthetic cone cluster points in vehicle base/lidar frame (x forward, y left)
-        dummy_points = [
-            (4.0, 2.0, 0.2),
-            (4.0, -2.0, 0.2),
-            (8.0, 2.2, 0.2),
-            (8.0, -1.8, 0.2),
-            (12.0, 2.5, 0.2),
-            (12.0, -1.5, 0.2),
-        ]
-        point_step = 12  # 3 x float32
-        buffer = bytearray()
-        for px, py, pz in dummy_points:
-            buffer.extend(struct.pack('<fff', px, py, pz))
-
-        msg = PointCloud2()
-        msg.header.stamp = stamp
-        msg.header.frame_id = 'lidar_link'
-        msg.height = 1
-        msg.width = len(dummy_points)
-        msg.fields = [
+        pc = PointCloud2()
+        pc.header.stamp = stamp
+        pc.header.frame_id = 'lidar'
+        pc.height = 1
+        pc.width = len(pts)
+        pc.fields = [
             PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
             PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
             PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
         ]
-        msg.is_bigendian = False
-        msg.point_step = point_step
-        msg.row_step = point_step * len(dummy_points)
-        msg.data = bytes(buffer)
-        msg.is_dense = True
-        self._lidar_pub.publish(msg)
+        pc.is_bigendian = False
+        pc.point_step = 12
+        pc.row_step = pc.point_step * pc.width
+        pc.is_dense = True
+        pc.data = b''.join(struct.pack('<fff', *p) for p in pts)
+        self._lidar_pub.publish(pc)
 
-    def _publish_mission(self) -> None:
-        msg = String()
-        msg.data = self._mission
-        self._mission_pub.publish(msg)
+    def _step_vehicle(self) -> None:
+        # Safety: stop if the controller goes silent.
+        timeout = float(self.get_parameter('cmd_timeout_s').value)
+        if self._last_cmd_time is None or \
+                (self.get_clock().now() - self._last_cmd_time).nanoseconds * 1e-9 > timeout:
+            self._v = self._yaw_rate = 0.0
+
+        self._yaw = math.atan2(math.sin(self._yaw + self._yaw_rate * self._dt),
+                               math.cos(self._yaw + self._yaw_rate * self._dt))
+        self._x += self._v * math.cos(self._yaw) * self._dt
+        self._y += self._v * math.sin(self._yaw) * self._dt
+
+        odom = Odometry()
+        odom.header.stamp = self.get_clock().now().to_msg()
+        odom.header.frame_id = 'odom'
+        odom.child_frame_id = 'base_link'
+        odom.pose.pose.position.x = self._x
+        odom.pose.pose.position.y = self._y
+        odom.pose.pose.orientation.z = math.sin(self._yaw / 2.0)
+        odom.pose.pose.orientation.w = math.cos(self._yaw / 2.0)
+        odom.twist.twist.linear.x = self._v
+        odom.twist.twist.angular.z = self._yaw_rate
+        self._odom_pub.publish(odom)
+
+        self._tick += 1
+        if self._tick % 250 == 0:
+            self.get_logger().info(
+                f'Vehicle pose=({self._x:.2f}, {self._y:.2f}, {self._yaw:.2f}) v={self._v:.2f}')
 
 
 def main(args=None) -> None:
@@ -165,11 +159,11 @@ def main(args=None) -> None:
     node = PsiNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
